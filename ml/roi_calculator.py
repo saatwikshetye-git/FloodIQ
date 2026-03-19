@@ -1,178 +1,280 @@
 """
 roi_calculator.py
------------------
-Calculates Return on Investment (ROI) for flood mitigation interventions.
+=================
+FloodIQ — Flood Intervention ROI Calculator. Pure math, no ML.
 
-For each proposed intervention (e.g., adding pump stations, expanding
-drainage, deploying early-warning systems), this module estimates:
-  - Expected damage reduction (INR cr) using causal ATE
-  - Intervention cost (INR cr)
-  - Net benefit and ROI percentage
-  - Benefit-Cost Ratio (BCR)
+Estimates the return on investment for drain maintenance interventions
+using a fixed cost lookup table and causal risk-reduction estimates.
 
-Cost and damage multiplier assumptions are configurable via INTERVENTION_PARAMS.
+Cost table (INR):
+    clear_drain_small    :     12,000
+    clear_drain_medium   :     45,000
+    clear_drain_major    :    180,000
+    desilting_minor      :     25,000
+    desilting_major      :    120,000
+    CCTV_inspection      :     35,000
+    lining_repair_per_m  :      8,000
+
+Public API
+----------
+estimate_damage_prevented(risk_reduction_pct, ward_exposure_crore) -> float
+compute_roi(intervention_dict, ward_exposure_crore)                -> dict
+optimize_budget(interventions_with_roi, total_budget_inr)         -> dict
+generate_mock_interventions(ward_id, n)                           -> list[dict]
+
+Usage
+-----
+    python -m ml.roi_calculator
 """
 
-import logging
-from typing import Dict, List, Optional
+from __future__ import annotations
 
-import numpy as np
+import sys
+import random
+from typing import Dict, List
+
 import pandas as pd
 
-logger = logging.getLogger(__name__)
-
-# ── Intervention parameter library ───────────────────────────────────────────
-# cost_per_unit: INR crore per unit increase in treatment variable
-# damage_per_severity_unit: INR crore of expected damage per severity unit
-# description: human-readable label
-INTERVENTION_PARAMS: Dict[str, Dict] = {
-    "pump_count": {
-        "cost_per_unit": 2.5,           # ~₹2.5 Cr per pump station
-        "description": "Install additional pump station",
-        "unit": "pump",
-    },
-    "drainage_coverage": {
-        "cost_per_unit": 15.0,          # ~₹15 Cr per 1% coverage increase
-        "description": "Expand drainage network by 1%",
-        "unit": "% coverage",
-    },
-    "early_warning_lag": {
-        "cost_per_unit": 0.8,           # ~₹0.8 Cr per hour lag reduction
-        "description": "Reduce early-warning lag by 1 hour",
-        "unit": "hour",
-    },
+# ---------------------------------------------------------------------------
+# Intervention cost lookup table (INR)
+# ---------------------------------------------------------------------------
+INTERVENTION_COSTS: Dict[str, int] = {
+    "clear_drain_small":   12_000,
+    "clear_drain_medium":  45_000,
+    "clear_drain_major":  180_000,
+    "desilting_minor":     25_000,
+    "desilting_major":    120_000,
+    "CCTV_inspection":     35_000,
+    "lining_repair_per_m":  8_000,
 }
 
-# Average economic damage per flood severity unit (city-level estimate, INR Cr)
-DEFAULT_DAMAGE_PER_SEVERITY_UNIT: float = 50.0
+_CRORE = 1_00_00_000  # 1 crore = 10,000,000 INR
 
+
+# ===========================================================================
+# 1. estimate_damage_prevented
+# ===========================================================================
+
+def estimate_damage_prevented(
+    risk_reduction_pct: float,
+    ward_exposure_crore: float,
+) -> float:
+    """
+    Estimate the economic damage prevented by a given risk reduction.
+
+    Parameters
+    ----------
+    risk_reduction_pct   : Percentage points of flood risk reduced (0–100).
+    ward_exposure_crore  : Total economic exposure of the ward (INR Crore).
+
+    Returns
+    -------
+    float — damage prevented in INR Crore.
+    """
+    return (risk_reduction_pct / 100.0) * ward_exposure_crore
+
+
+# ===========================================================================
+# 2. compute_roi
+# ===========================================================================
 
 def compute_roi(
-    intervention: str,
-    ate: float,
-    units_invested: float = 1.0,
-    damage_per_severity_unit: float = DEFAULT_DAMAGE_PER_SEVERITY_UNIT,
-    params: Optional[Dict] = None,
+    intervention_dict: Dict,
+    ward_exposure_crore: float,
 ) -> Dict:
     """
-    Compute ROI for a single intervention.
+    Compute cost, damage prevented, and ROI for a single drain intervention.
 
-    Args:
-        intervention: Key from INTERVENTION_PARAMS (e.g. 'pump_count').
-        ate: Average Treatment Effect on flood_severity (from causal_engine).
-             Negative ATE = severity reduction.
-        units_invested: Number of units of intervention applied.
-        damage_per_severity_unit: Economic damage (INR Cr) per severity unit.
-        params: Override INTERVENTION_PARAMS defaults if provided.
+    Parameters
+    ----------
+    intervention_dict : dict with keys:
+        - drain_id            : str
+        - type                : str (must be a key in INTERVENTION_COSTS)
+        - risk_reduction_pct  : float (0–100)
+        Additional optional keys are preserved in the output.
+    ward_exposure_crore : float — total economic exposure of the ward (INR Crore).
 
-    Returns:
-        dict with keys: intervention, description, units_invested,
-                        cost_cr, damage_reduction_cr, net_benefit_cr,
-                        roi_pct, bcr
+    Returns
+    -------
+    dict with original keys plus:
+        cost_inr                 : int    — intervention cost in INR
+        damage_prevented_crore   : float  — damage prevented in INR Crore
+        damage_prevented_inr     : float  — damage prevented in INR
+        roi_ratio                : float  — damage_prevented_inr / cost_inr
+        roi_label                : str    — e.g. "1 : ₹191 ROI"
     """
-    p = params or INTERVENTION_PARAMS.get(intervention, {})
-    cost_per_unit = p.get("cost_per_unit", 1.0)
-    description = p.get("description", intervention)
-    unit = p.get("unit", "unit")
+    intervention_type = intervention_dict.get("type", "")
+    if intervention_type not in INTERVENTION_COSTS:
+        raise ValueError(
+            f"Unknown intervention type '{intervention_type}'. "
+            f"Valid types: {list(INTERVENTION_COSTS.keys())}"
+        )
 
-    total_cost = cost_per_unit * units_invested
-    # ATE is effect per 1-unit change; scale by units invested
-    severity_reduction = abs(ate) * units_invested if ate < 0 else 0.0
-    damage_reduction = severity_reduction * damage_per_severity_unit
+    risk_reduction_pct = float(intervention_dict.get("risk_reduction_pct", 0.0))
 
-    net_benefit = damage_reduction - total_cost
-    roi_pct = (net_benefit / total_cost * 100) if total_cost > 0 else 0.0
-    bcr = (damage_reduction / total_cost) if total_cost > 0 else 0.0
+    cost_inr              = INTERVENTION_COSTS[intervention_type]
+    damage_prevented_cr   = estimate_damage_prevented(risk_reduction_pct, ward_exposure_crore)
+    damage_prevented_inr  = damage_prevented_cr * _CRORE
+    roi_ratio             = damage_prevented_inr / cost_inr if cost_inr > 0 else 0.0
+    roi_label             = f"1 : ₹{roi_ratio:.0f} ROI"
 
-    result = {
-        "intervention": intervention,
-        "description": description,
-        "unit": unit,
-        "units_invested": units_invested,
-        "cost_cr": round(total_cost, 2),
-        "damage_reduction_cr": round(damage_reduction, 2),
-        "net_benefit_cr": round(net_benefit, 2),
-        "roi_pct": round(roi_pct, 1),
-        "bcr": round(bcr, 2),
+    return {
+        **intervention_dict,
+        "cost_inr":               cost_inr,
+        "damage_prevented_crore": round(damage_prevented_cr, 4),
+        "damage_prevented_inr":   round(damage_prevented_inr, 2),
+        "roi_ratio":              round(roi_ratio, 2),
+        "roi_label":              roi_label,
     }
-    logger.info(
-        f"ROI [{intervention}]: cost=₹{total_cost:.1f}Cr, "
-        f"damage_saved=₹{damage_reduction:.1f}Cr, ROI={roi_pct:.1f}%"
-    )
-    return result
 
 
-def rank_by_roi(
-    intervention_ates: List[Dict],
-    units_invested: float = 1.0,
-    damage_per_severity_unit: float = DEFAULT_DAMAGE_PER_SEVERITY_UNIT,
-) -> pd.DataFrame:
+# ===========================================================================
+# 3. optimize_budget
+# ===========================================================================
+
+def optimize_budget(
+    interventions_with_roi: List[Dict],
+    total_budget_inr: float,
+) -> Dict:
     """
-    Rank multiple interventions by ROI.
+    Greedy knapsack: select interventions ranked by ROI until budget is exhausted.
 
-    Args:
-        intervention_ates: List of dicts with keys 'intervention' and 'ate',
-                           typically from causal_engine.rank_interventions().
-        units_invested: Units to simulate for each intervention.
-        damage_per_severity_unit: Damage multiplier (INR Cr / severity unit).
+    Parameters
+    ----------
+    interventions_with_roi : List of dicts from compute_roi() — must contain
+                             'cost_inr', 'roi_ratio', 'damage_prevented_crore'.
+    total_budget_inr       : Available budget in INR.
 
-    Returns:
-        DataFrame sorted by roi_pct descending.
+    Returns
+    -------
+    dict with keys:
+        selected_interventions       : list[dict] — chosen interventions
+        total_cost_inr               : float
+        total_damage_prevented_crore : float
+        budget_utilization_pct       : float
     """
-    rows = []
-    for item in intervention_ates:
-        result = compute_roi(
-            intervention=item["intervention"],
-            ate=item["ate"],
-            units_invested=units_invested,
-            damage_per_severity_unit=damage_per_severity_unit,
-        )
-        rows.append(result)
+    # Sort by roi_ratio descending (highest-return interventions first)
+    ranked = sorted(interventions_with_roi, key=lambda x: x.get("roi_ratio", 0), reverse=True)
 
-    df = pd.DataFrame(rows)
-    if not df.empty:
-        df = df.sort_values("roi_pct", ascending=False).reset_index(drop=True)
-    return df
+    selected       = []
+    spent          = 0.0
+    total_dmg_cr   = 0.0
+
+    for item in ranked:
+        cost = item.get("cost_inr", 0)
+        if spent + cost <= total_budget_inr:
+            selected.append(item)
+            spent        += cost
+            total_dmg_cr += item.get("damage_prevented_crore", 0.0)
+
+    utilization_pct = round((spent / total_budget_inr * 100) if total_budget_inr > 0 else 0.0, 2)
+
+    return {
+        "selected_interventions":       selected,
+        "total_cost_inr":               round(spent, 2),
+        "total_damage_prevented_crore": round(total_dmg_cr, 4),
+        "budget_utilization_pct":       utilization_pct,
+    }
 
 
-def budget_optimizer(
-    intervention_ates: List[Dict],
-    total_budget_cr: float,
-    damage_per_severity_unit: float = DEFAULT_DAMAGE_PER_SEVERITY_UNIT,
-) -> pd.DataFrame:
+# ===========================================================================
+# 4. generate_mock_interventions
+# ===========================================================================
+
+def generate_mock_interventions(ward_id: str, n: int = 8, seed: int = 42) -> List[Dict]:
     """
-    Greedy budget allocation: maximize total damage reduction within budget.
+    Generate synthetic drain intervention records for a ward.
 
-    Args:
-        intervention_ates: List of dicts with 'intervention' and 'ate'.
-        total_budget_cr: Available budget in INR Crore.
-        damage_per_severity_unit: Damage multiplier.
+    Used when real drain inspection data is unavailable.
 
-    Returns:
-        DataFrame of selected interventions with allocated units and costs.
+    Parameters
+    ----------
+    ward_id : Ward identifier string.
+    n       : Number of interventions to generate.
+    seed    : RNG seed for reproducibility.
+
+    Returns
+    -------
+    List of n dicts, each with keys: drain_id, ward_id, type, risk_reduction_pct.
     """
-    remaining = total_budget_cr
-    allocations = []
+    rng = random.Random(seed + sum(ord(c) for c in ward_id))
+    types = list(INTERVENTION_COSTS.keys())
+    interventions = []
 
-    # Sort by BCR to greedily pick highest-value interventions first
-    ranked = rank_by_roi(intervention_ates, units_invested=1.0, damage_per_severity_unit=damage_per_severity_unit)
+    for i in range(1, n + 1):
+        drain_num         = rng.randint(1, 99)
+        drain_suffix      = rng.choice(list("ABCDEFGH"))
+        risk_reduction    = round(rng.uniform(5.0, 40.0), 1)
+        chosen_type       = rng.choice(types)
 
-    for _, row in ranked.iterrows():
-        if remaining <= 0:
-            break
-        cost_per = INTERVENTION_PARAMS.get(row["intervention"], {}).get("cost_per_unit", 1.0)
-        if cost_per <= 0:
-            continue
-        affordable_units = min(int(remaining // cost_per), 20)  # cap at 20 units
-        if affordable_units < 1:
-            continue
-        result = compute_roi(
-            intervention=row["intervention"],
-            ate=next(x["ate"] for x in intervention_ates if x["intervention"] == row["intervention"]),
-            units_invested=float(affordable_units),
-            damage_per_severity_unit=damage_per_severity_unit,
-        )
-        allocations.append(result)
-        remaining -= result["cost_cr"]
+        interventions.append({
+            "drain_id":           f"drain_{drain_num:02d}{drain_suffix}",
+            "ward_id":            ward_id,
+            "type":               chosen_type,
+            "risk_reduction_pct": risk_reduction,
+        })
 
-    return pd.DataFrame(allocations)
+    return interventions
+
+
+# ===========================================================================
+# Entry point
+# ===========================================================================
+
+if __name__ == "__main__":
+    ward_id             = "ward_KE"
+    total_budget_inr    = 50_00_000     # 50 lakh INR
+    ward_exposure_crore = 25.0          # assumed ward economic exposure
+
+    print(f"\n{'═'*70}")
+    print(f"  FloodIQ — ROI Calculator  |  Ward: {ward_id}")
+    print(f"  Budget: ₹{total_budget_inr:,.0f}    Ward Exposure: ₹{ward_exposure_crore} Cr")
+    print(f"{'═'*70}\n")
+
+    # ── Generate mock interventions ───────────────────────────────────────
+    interventions = generate_mock_interventions(ward_id, n=8)
+
+    # ── Compute ROI for each ──────────────────────────────────────────────
+    with_roi = [compute_roi(iv, ward_exposure_crore) for iv in interventions]
+
+    # ── Action plan table ─────────────────────────────────────────────────
+    table_rows = [
+        {
+            "Drain ID":          r["drain_id"],
+            "Type":              r["type"],
+            "Risk ↓ %":          f"{r['risk_reduction_pct']:.1f}%",
+            "Cost (₹)":          f"₹{r['cost_inr']:,}",
+            "Dmg Prevented (Cr)":f"₹{r['damage_prevented_crore']:.3f} Cr",
+            "ROI Ratio":         r["roi_label"],
+        }
+        for r in sorted(with_roi, key=lambda x: x["roi_ratio"], reverse=True)
+    ]
+
+    print("  All Interventions (sorted by ROI):")
+    print(pd.DataFrame(table_rows).to_string(index=False))
+
+    # ── Optimised budget allocation ───────────────────────────────────────
+    plan = optimize_budget(with_roi, total_budget_inr)
+
+    print(f"\n{'─'*70}")
+    print(f"  Optimised Action Plan  (Budget: ₹{total_budget_inr:,.0f})")
+    print(f"{'─'*70}")
+
+    selected_rows = [
+        {
+            "Drain ID": r["drain_id"],
+            "Type":     r["type"],
+            "Cost (₹)": f"₹{r['cost_inr']:,}",
+            "ROI":      r["roi_label"],
+        }
+        for r in plan["selected_interventions"]
+    ]
+    if selected_rows:
+        print(pd.DataFrame(selected_rows).to_string(index=False))
+    else:
+        print("  (No interventions fit within budget)")
+
+    print(f"\n  Total cost              : ₹{plan['total_cost_inr']:,.0f}")
+    print(f"  Total damage prevented  : ₹{plan['total_damage_prevented_crore']:.3f} Cr")
+    print(f"  Budget utilisation      : {plan['budget_utilization_pct']:.1f}%")
+    print(f"{'═'*70}\n")

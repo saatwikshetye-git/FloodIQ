@@ -56,27 +56,22 @@ logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 
-# ---------------------------------------------------------------------------
-# Causal DAG — GML format (avoids pydot dependency issues)
-# ---------------------------------------------------------------------------
-FLOOD_DAG = """
-graph [
-  directed 1
-  node [ id "rainfall"       label "rainfall" ]
-  node [ id "drain_blockage" label "drain_blockage" ]
-  node [ id "sink_points"    label "sink_points" ]
-  node [ id "accumulation"   label "accumulation" ]
-  node [ id "overflow"       label "overflow" ]
-  node [ id "flood"          label "flood" ]
+import networkx as nx
 
-  edge [ source "rainfall"       target "accumulation" ]
-  edge [ source "drain_blockage" target "accumulation" ]
-  edge [ source "sink_points"    target "accumulation" ]
-  edge [ source "accumulation"   target "overflow" ]
-  edge [ source "drain_blockage" target "overflow" ]
-  edge [ source "overflow"       target "flood" ]
-]
-"""
+
+def _build_nx_dag() -> nx.DiGraph:
+    """Build the flood causality DAG as a networkx DiGraph (bypasses pydot)."""
+    G = nx.DiGraph()
+    edges = [
+        ("rainfall",       "accumulation"),
+        ("drain_blockage", "accumulation"),
+        ("sink_points",    "accumulation"),
+        ("accumulation",   "overflow"),
+        ("drain_blockage", "overflow"),
+        ("overflow",       "flood"),
+    ]
+    G.add_edges_from(edges)
+    return G
 
 # Weights for deriving the synthetic `accumulation` intermediate variable.
 # Encode domain intuition: rainfall is the dominant cause, blocked drains
@@ -207,7 +202,7 @@ def build_causal_model(
             data=data,
             treatment=treatment,
             outcome=outcome,
-            graph=FLOOD_DAG,
+            graph=_build_nx_dag(),
         )
 
         # Identify
