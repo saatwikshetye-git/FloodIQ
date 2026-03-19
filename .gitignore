@@ -1,0 +1,38 @@
+# Environment
+.env
+*.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+.venv/
+venv/
+env/
+
+# Data & models (large files — use DVC or similar)
+data/raw/*.parquet
+data/raw/*.csv
+data/wards/*.geojson
+data/ndma/*.parquet
+ml/models/*.pkl
+ml/models/*.joblib
+
+# Reports output
+reports/output/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+*.tar
