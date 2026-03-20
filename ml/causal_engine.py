@@ -213,7 +213,7 @@ def build_causal_model(
         estimate = model.estimate_effect(
             estimand,
             method_name="backdoor.linear_regression",
-            confidence_intervals=True,
+            confidence_intervals=False,
         )
 
     ate = estimate.value
