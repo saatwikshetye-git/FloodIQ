@@ -23,15 +23,17 @@ Usage
 
 from __future__ import annotations
 
+import calendar
 import logging
 import sys
 import warnings
 from pathlib import Path
-from typing import Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import geopandas as gpd
+import requests
 from shapely.geometry import Point, Polygon
 
 # ---------------------------------------------------------------------------
@@ -63,8 +65,15 @@ CITY_BBOX: dict[str, Tuple[float, float, float, float]] = {
     "bengaluru": (12.83, 77.46, 13.14, 77.78),
 }
 
-N_WARDS = 24          # synthetic ward count when no GeoJSON is available
-RNG_SEED = 42         # deterministic synthetic data
+# City centre coordinates for NASA POWER API
+CITY_COORDS: dict[str, dict[str, float]] = {
+    "mumbai":    {"lat": 19.076, "lon": 72.877},
+    "chennai":   {"lat": 13.082, "lon": 80.270},
+    "bengaluru": {"lat": 12.971, "lon": 77.594},
+}
+
+N_WARDS  = 24    # synthetic ward count when no GeoJSON is available
+RNG_SEED = 42    # deterministic synthetic data
 
 
 def _rng(city: str) -> np.random.Generator:
@@ -84,38 +93,129 @@ def _bbox(city: str) -> Tuple[float, float, float, float]:
 
 
 # ===========================================================================
-# 1. IMD RAINFALL
+# 1. IMD RAINFALL  (with NASA POWER fallback before synthetic)
 # ===========================================================================
+
+def _fetch_nasa_power_rainfall(city: str) -> Optional[pd.DataFrame]:
+    """
+    Fetch monthly rainfall from NASA POWER API (no key needed).
+    Returns DataFrame with columns: date, ward_id, rainfall_mm
+    where date is the first day of each month and rainfall_mm is the
+    monthly total distributed across N_WARDS wards with ±15% variance.
+    Returns None on any failure.
+    """
+    coords = CITY_COORDS.get(city.lower())
+    if coords is None:
+        logger.warning(f"[rainfall] City '{city}' not in CITY_COORDS — skipping NASA POWER.")
+        return None
+
+    lat, lon = coords["lat"], coords["lon"]
+    url = (
+        "https://power.larc.nasa.gov/api/temporal/monthly/point"
+        f"?parameters=PRECTOTCORR&community=RE"
+        f"&longitude={lon}&latitude={lat}"
+        f"&start=2010&end=2022&format=JSON"
+    )
+
+    try:
+        logger.info(f"[rainfall] Fetching NASA POWER data for {city} …")
+        resp = requests.get(url, timeout=30)
+        resp.raise_for_status()
+        raw = resp.json()
+
+        monthly_raw = (
+            raw.get("properties", {})
+               .get("parameter", {})
+               .get("PRECTOTCORR")
+        )
+        if not monthly_raw:
+            logger.error("[rainfall] NASA POWER response missing PRECTOTCORR.")
+            return None
+
+        # Build city-level monthly totals (mm/day → mm/month)
+        records = []
+        for yyyymm, value in monthly_raw.items():
+            if value == -999:
+                value = 0.0
+            yr  = int(yyyymm[:4])
+            mo  = int(yyyymm[4:6])
+            days = calendar.monthrange(yr, mo)[1]
+            records.append({
+                "date":        pd.Timestamp(year=yr, month=mo, day=1),
+                "rainfall_mm": float(value) * days,
+            })
+
+        if not records:
+            logger.error("[rainfall] No valid records from NASA POWER.")
+            return None
+
+        df_city = pd.DataFrame(records).sort_values("date").reset_index(drop=True)
+
+        # Distribute to 24 wards with ±15% ward-level variance
+        rng = np.random.default_rng(RNG_SEED)
+        ward_factors = rng.uniform(0.85, 1.15, size=N_WARDS)
+
+        ward_dfs = []
+        for i in range(N_WARDS):
+            df_w = df_city.copy()
+            df_w["ward_id"]      = f"W{i+1:02d}"
+            df_w["rainfall_mm"]  = df_w["rainfall_mm"] * ward_factors[i]
+            ward_dfs.append(df_w)
+
+        df_all = pd.concat(ward_dfs, ignore_index=True)[["date", "ward_id", "rainfall_mm"]]
+        logger.info(
+            f"[rainfall] NASA POWER success: {len(df_city)} months × {N_WARDS} wards"
+        )
+        return df_all
+
+    except requests.RequestException as exc:
+        logger.error(f"[rainfall] NASA POWER request failed: {exc}")
+        return None
+    except Exception as exc:
+        logger.error(f"[rainfall] Unexpected error from NASA POWER: {exc}")
+        return None
+
 
 def fetch_imd_rainfall(city: str, date_range: Tuple[str, str]) -> pd.DataFrame:
     """
-    Load rainfall CSV and return per-ward monsoon aggregates.
+    Load rainfall data and return per-ward monsoon aggregates.
 
-    Source file: data/raw/{city}_rainfall.csv
-    Expected columns: date, ward_id, rainfall_mm
+    Priority order:
+      1. Cache at data/raw/{city}_rainfall.csv
+      2. NASA POWER API (free, no key)
+      3. Synthetic fallback
 
     Returns
     -------
     pd.DataFrame
-        Index: ward_id
-        Columns: avg_rainfall_mm_per_monsoon, max_3day_rainfall_mm
+        Columns: ward_id, avg_rainfall_mm_per_monsoon, max_3day_rainfall_mm
     """
-    path = RAW_DIR / f"{city.lower()}_rainfall.csv"
+    city_key  = city.lower()
+    cache_path = RAW_DIR / f"{city_key}_rainfall.csv"
+    start      = pd.Timestamp(date_range[0])
+    end        = pd.Timestamp(date_range[1])
 
-    if path.exists():
-        logger.info(f"[rainfall] Loading {path}")
-        df = pd.read_csv(path, parse_dates=["date"])
+    # ── 1. Cache ─────────────────────────────────────────────────────────────
+    if cache_path.exists():
+        logger.info(f"[rainfall] Loading cache: {cache_path}")
+        df = pd.read_csv(cache_path, parse_dates=["date"])
     else:
-        logger.warning(
-            f"[rainfall] ⚠ {path} not found — generating SYNTHETIC rainfall data."
-        )
-        df = _synthetic_rainfall(city, date_range)
+        # ── 2. NASA POWER ─────────────────────────────────────────────────────
+        df = _fetch_nasa_power_rainfall(city_key)
+        if df is not None:
+            df.to_csv(cache_path, index=False)
+            logger.info(f"[rainfall] Cached NASA POWER data → {cache_path}")
+        else:
+            # ── 3. Synthetic fallback ─────────────────────────────────────────
+            logger.warning(
+                f"[rainfall] ⚠ NASA POWER failed — generating SYNTHETIC rainfall data."
+            )
+            df = _synthetic_rainfall(city_key, date_range)
 
-    # Filter to date range
-    start, end = pd.Timestamp(date_range[0]), pd.Timestamp(date_range[1])
+    # Filter to requested date range
     df = df[(df["date"] >= start) & (df["date"] <= end)].copy()
 
-    # --- per-ward aggregates ------------------------------------------------
+    # ── Per-ward aggregates ──────────────────────────────────────────────────
     daily = (
         df.groupby(["ward_id", "date"])["rainfall_mm"]
         .sum()
@@ -123,14 +223,12 @@ def fetch_imd_rainfall(city: str, date_range: Tuple[str, str]) -> pd.DataFrame:
         .sort_values(["ward_id", "date"])
     )
 
-    # avg_rainfall_mm_per_monsoon: mean daily rainfall across the period
     avg_rain = (
         daily.groupby("ward_id")["rainfall_mm"]
         .mean()
         .rename("avg_rainfall_mm_per_monsoon")
     )
 
-    # max_3day_rainfall_mm: maximum 3-day rolling sum per ward
     def max_3day(grp: pd.DataFrame) -> float:
         return grp["rainfall_mm"].rolling(3, min_periods=1).sum().max()
 
@@ -156,9 +254,7 @@ def _synthetic_rainfall(city: str, date_range: Tuple[str, str]) -> pd.DataFrame:
 
     rows = []
     for ward in wards:
-        # Gamma-distributed daily rainfall — realistic monsoon shape
         base = rng.gamma(shape=2.5, scale=8.0, size=len(dates))
-        # ~40 % of days are dry
         dry  = rng.random(len(dates)) < 0.40
         base[dry] = 0.0
         for d, mm in zip(dates, base):
@@ -210,10 +306,9 @@ def _synthetic_dem(city: str) -> pd.DataFrame:
     rows = []
     for i in range(1, N_WARDS + 1):
         ward_id = f"W{i:02d}"
-        n_sinks = rng.integers(3, 9)  # 3–8 sink points per ward
+        n_sinks = rng.integers(3, 9)
         lats = rng.uniform(lat_min, lat_max, n_sinks)
         lons = rng.uniform(lon_min, lon_max, n_sinks)
-        # Low-lying wards get lower elevations
         base_elev = rng.uniform(0.5, 30.0)
         elevs = np.clip(rng.normal(base_elev, 2.0, n_sinks), 0.1, 60.0)
         for lat, lon, elev in zip(lats, lons, elevs):
@@ -246,7 +341,6 @@ def fetch_ward_boundaries(city: str) -> gpd.GeoDataFrame:
     if path.exists():
         logger.info(f"[wards] Loading {path}")
         gdf = gpd.read_file(path)
-        # Normalise ward_id column name
         for candidate in ("ward_id", "WARD_ID", "WardID", "id"):
             if candidate in gdf.columns:
                 gdf = gdf.rename(columns={candidate: "ward_id"})
@@ -263,15 +357,97 @@ def fetch_ward_boundaries(city: str) -> gpd.GeoDataFrame:
     return gdf
 
 
-def _synthetic_ward_boundaries(city: str) -> gpd.GeoDataFrame:
-    """Generate a grid of small rectangular polygons covering the city bbox."""
-    rng = _rng(city)
-    lat_min, lon_min, lat_max, lon_max = _bbox(city)
+def _fetch_worldpop_population(city: str) -> Optional[dict]:
+    """
+    Fetch ward-level population estimates from WorldPop REST API.
+    Generates 24 ward centroids on a 4×6 grid across the city bbox,
+    calls the API for each, and returns a dict mapping ward_id -> population.
+    Returns None if all calls fail. Caches to data/raw/{city}_population.csv.
+    """
+    import time
 
-    # 4 × 6 grid = 24 wards
+    cache_path = RAW_DIR / f"{city.lower()}_population.csv"
+
+    # Load from cache if available
+    if cache_path.exists():
+        logger.info(f"[population] Loading cached WorldPop data: {cache_path}")
+        df = pd.read_csv(cache_path)
+        return dict(zip(df["ward_id"], df["population"]))
+
+    lat_min, lon_min, lat_max, lon_max = _bbox(city)
     n_rows, n_cols = 4, 6
     dlat = (lat_max - lat_min) / n_rows
     dlon = (lon_max - lon_min) / n_cols
+
+    # Centroid for each grid cell
+    centroids = []
+    for r in range(n_rows):
+        for c in range(n_cols):
+            clat = lat_min + (r + 0.5) * dlat
+            clon = lon_min + (c + 0.5) * dlon
+            centroids.append((clat, clon))
+
+    result = {}
+    success_count = 0
+
+    for i, (lat, lon) in enumerate(centroids):
+        ward_id = f"W{i+1:02d}"
+        url = (
+            f"https://api.worldpop.org/v1/wopr/pointestimate"
+            f"?iso3=IND&ver=1.0&lat={lat:.4f}&lon={lon:.4f}"
+        )
+        try:
+            resp = requests.get(url, timeout=15)
+            resp.raise_for_status()
+            data = resp.json()
+            male   = data.get("data", {}).get("total_m", 0) or 0
+            female = data.get("data", {}).get("total_f", 0) or 0
+            total  = int(male + female)
+            if total > 0:
+                result[ward_id] = total
+                success_count += 1
+            else:
+                result[ward_id] = None
+        except Exception as exc:
+            logger.warning(f"[population] WorldPop failed for {ward_id} ({lat},{lon}): {exc}")
+            result[ward_id] = None
+
+        time.sleep(0.2)  # be polite to the API
+
+    if success_count == 0:
+        logger.warning("[population] All WorldPop calls failed — will use synthetic population.")
+        return None
+
+    logger.info(f"[population] WorldPop: {success_count}/24 wards fetched successfully.")
+
+    # Cache results
+    cache_df = pd.DataFrame([
+        {"ward_id": wid, "population": pop}
+        for wid, pop in result.items()
+    ])
+    cache_df.to_csv(cache_path, index=False)
+    logger.info(f"[population] Cached → {cache_path}")
+
+    return result
+
+
+def _synthetic_ward_boundaries(city: str) -> gpd.GeoDataFrame:
+    """
+    Generate a grid of small rectangular polygons covering the city bbox.
+    Attempts to use real WorldPop population estimates; falls back to
+    synthetic random values for any ward where the API returned None.
+    """
+    rng = _rng(city)
+    lat_min, lon_min, lat_max, lon_max = _bbox(city)
+
+    n_rows, n_cols = 4, 6
+    dlat = (lat_max - lat_min) / n_rows
+    dlon = (lon_max - lon_min) / n_cols
+
+    # Try to get real population data
+    worldpop = _fetch_worldpop_population(city)
+    real_count = 0
+    synthetic_count = 0
 
     rows = []
     idx  = 1
@@ -285,10 +461,23 @@ def _synthetic_ward_boundaries(city: str) -> gpd.GeoDataFrame:
                 (lon0 + dlon, lat0 + dlat),
                 (lon0,        lat0 + dlat),
             ])
-            pop = int(rng.integers(20_000, 200_000))
-            rows.append({"ward_id": f"W{idx:02d}", "population": pop, "geometry": poly})
+            ward_id = f"W{idx:02d}"
+
+            # Use WorldPop value if available, else synthetic
+            if worldpop and worldpop.get(ward_id):
+                pop = int(worldpop[ward_id])
+                real_count += 1
+            else:
+                pop = int(rng.integers(20_000, 200_000))
+                synthetic_count += 1
+
+            rows.append({"ward_id": ward_id, "population": pop, "geometry": poly})
             idx += 1
 
+    logger.info(
+        f"[population] {city}: {real_count} real (WorldPop) + "
+        f"{synthetic_count} synthetic population values"
+    )
     return gpd.GeoDataFrame(rows, crs="EPSG:4326")
 
 
@@ -326,9 +515,9 @@ def fetch_municipal_complaints(city: str, date_range: Tuple[str, str]) -> pd.Dat
     df["unresolved"]      = df["date_resolved"].isna().astype(int)
 
     agg = df.groupby("ward_id").agg(
-        complaint_count    = ("ward_id",        "count"),
-        avg_resolution_days= ("resolution_days", "mean"),
-        unresolved_ratio   = ("unresolved",      "mean"),
+        complaint_count     = ("ward_id",         "count"),
+        avg_resolution_days = ("resolution_days",  "mean"),
+        unresolved_ratio    = ("unresolved",       "mean"),
     ).reset_index()
 
     agg["avg_resolution_days"] = agg["avg_resolution_days"].round(1)
@@ -358,7 +547,7 @@ def _synthetic_complaints(city: str, date_range: Tuple[str, str]) -> pd.DataFram
         for _ in range(n):
             filed_offset = rng.integers(0, span)
             filed        = start + pd.Timedelta(days=int(filed_offset))
-            unresolved   = rng.random() < 0.15           # 15 % unresolved
+            unresolved   = rng.random() < 0.15
             if unresolved:
                 resolved = pd.NaT
             else:
@@ -403,9 +592,9 @@ def fetch_ndma_flood_events(city: str) -> pd.DataFrame:
         df = _synthetic_ndma(city)
 
     agg = df.groupby("ward_id").agg(
-        flood_frequency  = ("flooded",       "mean"),   # fraction of years flooded
-        avg_damage_crore = ("damage_crore",  "mean"),
-        total_flood_years= ("flooded",       "sum"),
+        flood_frequency   = ("flooded",      "mean"),
+        avg_damage_crore  = ("damage_crore", "mean"),
+        total_flood_years = ("flooded",      "sum"),
     ).reset_index()
 
     agg["flood_frequency"]   = agg["flood_frequency"].round(3)
@@ -426,11 +615,10 @@ def _synthetic_ndma(city: str) -> pd.DataFrame:
     years = list(range(2010, 2025))
     rows  = []
     for ward in wards:
-        # Each ward has a latent flood-proneness probability
-        p_flood = float(rng.beta(a=2, b=5))      # realistic: most wards 20–50 %
+        p_flood = float(rng.beta(a=2, b=5))
         for year in years:
-            flooded       = int(rng.random() < p_flood)
-            damage_crore  = round(float(rng.exponential(scale=8.0)) * flooded, 2)
+            flooded      = int(rng.random() < p_flood)
+            damage_crore = round(float(rng.exponential(scale=8.0)) * flooded, 2)
             rows.append({
                 "ward_id":      ward,
                 "year":         year,
@@ -448,19 +636,6 @@ def build_feature_store(city: str, date_range: Tuple[str, str] = ("2023-06-01", 
     """
     Merge all feature sources on ward_id and save a parquet feature store.
 
-    Steps
-    -----
-    1. Fetch all five data sources.
-    2. Spatial-join sink-point counts into ward polygons (low_lying_sink_count,
-       min_elevation_m, avg_elevation_m).
-    3. Merge all dataframes on ward_id.
-    4. Save to  data/feature_store_{city}.parquet.
-
-    Parameters
-    ----------
-    city       : City name (case-insensitive), e.g. "Mumbai".
-    date_range : (start_date, end_date) ISO strings for time-filtering.
-
     Returns
     -------
     pd.DataFrame with one row per ward and all engineered features.
@@ -468,16 +643,14 @@ def build_feature_store(city: str, date_range: Tuple[str, str] = ("2023-06-01", 
     city_key = city.lower()
     logger.info(f"═══ Building feature store for {city} ({date_range[0]} → {date_range[1]}) ═══")
 
-    # ── Fetch each source ──────────────────────────────────────────────────
-    df_rain    = fetch_imd_rainfall(city_key, date_range)
-    gdf_sinks  = fetch_dem_terrain(city_key)
-    gdf_wards  = fetch_ward_boundaries(city_key)
-    df_compl   = fetch_municipal_complaints(city_key, date_range)
-    df_ndma    = fetch_ndma_flood_events(city_key)
+    df_rain   = fetch_imd_rainfall(city_key, date_range)
+    gdf_sinks = fetch_dem_terrain(city_key)
+    gdf_wards = fetch_ward_boundaries(city_key)
+    df_compl  = fetch_municipal_complaints(city_key, date_range)
+    df_ndma   = fetch_ndma_flood_events(city_key)
 
-    # ── Spatial join: count sink points per ward ───────────────────────────
     logger.info("[feature_store] Spatial join: sink points → ward polygons")
-    wards_proj = gdf_wards.to_crs("EPSG:32643")   # UTM zone 43N covers India
+    wards_proj = gdf_wards.to_crs("EPSG:32643")
     sinks_proj = gdf_sinks.to_crs("EPSG:32643")
 
     joined = gpd.sjoin(sinks_proj, wards_proj[["ward_id", "geometry"]], how="left", predicate="within")
@@ -495,27 +668,22 @@ def build_feature_store(city: str, date_range: Tuple[str, str] = ("2023-06-01", 
     sink_agg["min_elevation_m"] = sink_agg["min_elevation_m"].round(2)
     sink_agg["avg_elevation_m"] = sink_agg["avg_elevation_m"].round(2)
 
-    # ── Build base from ward boundaries ────────────────────────────────────
     base = gdf_wards[["ward_id", "population"]].copy()
     if "population" not in base.columns:
         base["population"] = np.nan
 
-    # ── Merge all sources ──────────────────────────────────────────────────
     df = (
         base
-        .merge(df_rain,   on="ward_id", how="left")
-        .merge(sink_agg,  on="ward_id", how="left")
-        .merge(df_compl,  on="ward_id", how="left")
-        .merge(df_ndma,   on="ward_id", how="left")
+        .merge(df_rain,  on="ward_id", how="left")
+        .merge(sink_agg, on="ward_id", how="left")
+        .merge(df_compl, on="ward_id", how="left")
+        .merge(df_ndma,  on="ward_id", how="left")
     )
 
-    # ── Derived features ───────────────────────────────────────────────────
-    # complaints per 1000 residents
     df["complaints_per_1k"] = (
         df["complaint_count"] / (df["population"] / 1000)
     ).round(3)
 
-    # composite flood-risk proxy (higher = riskier)
     df["flood_risk_proxy"] = (
           0.35 * df["flood_frequency"].fillna(0)
         + 0.25 * (df["avg_rainfall_mm_per_monsoon"].fillna(0) / df["avg_rainfall_mm_per_monsoon"].max())
@@ -525,7 +693,6 @@ def build_feature_store(city: str, date_range: Tuple[str, str] = ("2023-06-01", 
         + 0.10 * (df["low_lying_sink_count"].fillna(0) / df["low_lying_sink_count"].max())
     ).round(4)
 
-    # ── Persist ────────────────────────────────────────────────────────────
     out_path = BASE_DIR / "data" / f"feature_store_{city_key}.parquet"
     df.to_parquet(out_path, index=False)
     logger.info(f"[feature_store] ✓ Saved → {out_path}  shape={df.shape}")
